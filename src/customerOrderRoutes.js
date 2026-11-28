@@ -10,6 +10,9 @@ router.use(requireAuth, requireRole('customer'));
 const isUuid = (s) => /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(s));
 class UserError extends Error {}
 
+// Once Jekaplay has given a customer a birthday treat, their date of birth is locked.
+const LOCKED_SQL = `EXISTS (SELECT 1 FROM vouchers v WHERE v.user_id = users.id AND v.kind = 'birthday')`;
+
 // At most 5 orders per 10 minutes per customer.
 const recent = new Map();
 function tooMany(id) {
@@ -67,7 +70,7 @@ router.post('/orders', async (req, res) => {
     const o = (await c.query(
       `INSERT INTO orders (branch_id, channel, order_type, status, customer_id, created_by, delivery_fee_kobo,
                            subtotal_kobo, discount_kobo, total_kobo, notes)
-       VALUES ($1, 'web', $2::order_type, 'received', $3, NULL, 0, $4, 0, $4, $5) RETURNING id, order_no, total_kobo, status`,
+       VALUES ($1, 'web', $2::order_type, 'received', $3, NULL, 0, $4, 0, $4, $5) RETURNING id, order_no, total_kobo, status, pickup_code`,
       [branchId, orderType, customerId, subtotal, notes]
     )).rows[0];
     await c.query(
@@ -122,7 +125,7 @@ router.post('/orders', async (req, res) => {
 router.get('/orders', async (req, res) => {
   try {
     const { rows } = await query(
-      `SELECT o.id, o.order_no, o.placed_at, o.order_type, o.status, o.total_kobo, b.name AS branch,
+      `SELECT o.id, o.order_no, o.pickup_code, o.placed_at, o.order_type, o.status, o.total_kobo, b.name AS branch,
               (SELECT json_agg(json_build_object('menu_item_id', oi.menu_item_id, 'name', oi.name_snapshot, 'quantity', oi.quantity) ORDER BY oi.name_snapshot)
                  FROM order_items oi WHERE oi.order_id = o.id) AS items
          FROM orders o JOIN branches b ON b.id = o.branch_id
@@ -138,7 +141,10 @@ router.get('/orders', async (req, res) => {
 
 router.get('/profile', async (req, res) => {
   try {
-    const { rows } = await query(`SELECT id, full_name, phone, birthday FROM users WHERE id = $1 AND deleted_at IS NULL`, [req.user.id]);
+    const { rows } = await query(
+      `SELECT id, full_name, phone, birthday, ${LOCKED_SQL} AS birthday_locked FROM users WHERE id = $1 AND deleted_at IS NULL`,
+      [req.user.id]
+    );
     if (!rows[0]) return res.status(404).json({ error: 'Account not found' });
     res.json({ profile: rows[0] });
   } catch (err) {
@@ -147,7 +153,8 @@ router.get('/profile', async (req, res) => {
   }
 });
 
-// Name and birthday are optional extras (the birthday unlocks birthday offers).
+// Name and date of birth are optional extras (the date of birth unlocks birthday treats).
+// After a birthday treat has been given, the date of birth can no longer be changed.
 router.patch('/profile', async (req, res) => {
   try {
     const name = req.body?.full_name === undefined ? null : String(req.body.full_name).trim();
@@ -157,12 +164,19 @@ router.patch('/profile', async (req, res) => {
       birthday = String(req.body.birthday);
       const t = Date.parse(birthday);
       if (!/^\d{4}-\d{2}-\d{2}$/.test(birthday) || Number.isNaN(t) || t > Date.now() || t < Date.parse('1920-01-01')) {
-        return res.status(400).json({ error: 'Check the birthday date' });
+        return res.status(400).json({ error: 'Check the date of birth' });
+      }
+      const chk = (await query(
+        `SELECT (birthday IS DISTINCT FROM $2::date) AS changing, ${LOCKED_SQL} AS locked FROM users WHERE id = $1 AND deleted_at IS NULL`,
+        [req.user.id, birthday]
+      )).rows[0];
+      if (chk?.locked && chk.changing) {
+        return res.status(400).json({ error: 'Your date of birth can no longer be changed because we have already celebrated you.' });
       }
     }
     const { rows } = await query(
       `UPDATE users SET full_name = COALESCE($2, full_name), birthday = COALESCE($3::date, birthday), updated_at = now()
-        WHERE id = $1 AND deleted_at IS NULL RETURNING id, full_name, phone, birthday`,
+        WHERE id = $1 AND deleted_at IS NULL RETURNING id, full_name, phone, birthday, ${LOCKED_SQL} AS birthday_locked`,
       [req.user.id, name, birthday]
     );
     res.json({ profile: rows[0] });
