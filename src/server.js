@@ -4,6 +4,7 @@ import { query } from './db.js';
 import authRoutes, { bootstrapOwnerPassword } from './authRoutes.js';
 import adminRoutes from './adminRoutes.js';
 import opsRoutes from './opsRoutes.js';
+import collectRoutes from './collectRoutes.js';
 import manageRoutes from './manageRoutes.js';
 import menuRoutes from './menuRoutes.js';
 import customerRoutes from './customerRoutes.js';
@@ -57,6 +58,7 @@ app.get('/api/health', async (_req, res) => {
 app.use('/api/auth', authRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/ops', opsRoutes);
+app.use('/api/ops', collectRoutes);
 app.use('/api/manage', manageRoutes);
 app.use('/api/menu-admin', menuRoutes);
 app.use('/api/customers', customerRoutes);
