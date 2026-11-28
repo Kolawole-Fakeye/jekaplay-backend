@@ -1,13 +1,12 @@
 import { Router } from 'express';
 import crypto from 'node:crypto';
 import { query } from './db.js';
-import { hashPassword, verifyPassword, signToken, requireAuth } from './auth.js';
+import { hashPassword, verifyPassword, signToken, requireAuth, STAFF_ROLES } from './auth.js';
 
 const router = Router();
 
 const MAX_FAILS = 5;
 const LOCK_MINUTES = 15;
-const STAFF_ROLES = ['owner', 'admin', 'supervisor', 'staff'];
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
 
 // Accepts 0801..., 234801... or +234801... and stores +234801...
@@ -35,17 +34,30 @@ let dummyHash;
 const getDummy = async () => (dummyHash ??= await hashPassword('000000'));
 
 const WEAK = new Set(['1234', '4321', '123456', '654321', '123123', '112233']);
+// Staff PINs are 6 digits, customer PINs are 4 digits.
 function pinProblem(pin, isStaff) {
   const p = String(pin ?? '');
-  if (isStaff ? !/^\d{4}$/.test(p) : !/^\d{4}$/.test(p)) {
-    return isStaff ? 'Staff PINs must be exactly 4 digits' : 'PIN must be digits';
-  }
+  if (isStaff && !/^\d{6}$/.test(p)) return 'Staff PINs must be exactly 6 digits';
+  if (!isStaff && !/^\d{4}$/.test(p)) return 'PIN must be exactly 4 digits';
   if (/^(\d)\1+$/.test(p) || WEAK.has(p)) return 'That PIN is too easy to guess. Pick another.';
   return null;
 }
 
 // Creates a stay-signed-in session: short access token + long refresh token.
-async function issueSession(user) {
+// fresh = true is a new login. For staff accounts that starts a new single session:
+// any other device is signed out and its refresh tokens are deleted.
+async function issueSession(user, { fresh = false } = {}) {
+  let sid = null;
+  if (STAFF_ROLES.includes(user.role)) {
+    if (fresh) {
+      sid = crypto.randomUUID();
+      await query(`UPDATE users SET session_id = $2 WHERE id = $1`, [user.id, sid]);
+      await query(`DELETE FROM refresh_tokens WHERE user_id = $1`, [user.id]);
+    } else {
+      const r = await query(`SELECT session_id FROM users WHERE id = $1`, [user.id]);
+      sid = r.rows[0]?.session_id || null;
+    }
+  }
   const days = user.role === 'customer' ? 90 : 30;
   const refreshToken = crypto.randomBytes(32).toString('hex');
   await query(
@@ -54,7 +66,7 @@ async function issueSession(user) {
     [user.id, sha(refreshToken), days]
   );
   return {
-    accessToken: signToken(user),
+    accessToken: signToken(user, sid),
     refreshToken,
     user: { id: user.id, role: user.role, full_name: user.full_name },
   };
@@ -106,7 +118,7 @@ router.post('/login', async (req, res) => {
       `UPDATE users SET failed_pin_attempts = 0, locked_until = NULL, last_login_at = now() WHERE id = $1`,
       [user.id]
     );
-    res.json(await issueSession(user));
+    res.json(await issueSession(user, { fresh: true }));
   } catch (err) {
     console.error('Login error:', err);
     res.status(500).json({ error: 'Something went wrong. Please try again.' });
@@ -186,7 +198,7 @@ router.post('/set-pin', requireAuth, async (req, res) => {
     if (!ok) return res.status(401).json({ error: 'Current PIN is wrong' });
     await query(`UPDATE users SET password_hash = $2, must_change_pin = false WHERE id = $1`, [user.id, await hashPassword(String(newPin))]);
     await query(`UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`, [user.id]);
-    res.json(await issueSession(user));
+    res.json(await issueSession(user, { fresh: true }));
   } catch (err) {
     console.error('Set PIN error:', err);
     res.status(500).json({ error: 'Something went wrong' });
