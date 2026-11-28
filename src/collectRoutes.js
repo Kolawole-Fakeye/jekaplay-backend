@@ -106,4 +106,36 @@ router.post('/collect', h(async (req, res) => {
   res.status(out.code).json(out.body);
 }));
 
+// Number of orders nobody has started yet (drives the red blinking alert on the Orders tab).
+router.get('/orders/new-count', h(async (req, res) => {
+  const branchId = String(req.query.branch_id ?? '');
+  if (!(await canUseBranch(req, branchId))) return res.status(403).json({ error: 'You do not work at that outlet' });
+  const r = await query(
+    `SELECT count(*)::int AS n FROM orders WHERE branch_id = $1 AND status IN ('pending_payment', 'received')`,
+    [branchId]
+  );
+  res.json({ count: r.rows[0].n });
+}));
+
+// Who moved each live order through its steps, and when. Shown on the Orders board.
+router.get('/orders/trace', h(async (req, res) => {
+  const branchId = String(req.query.branch_id ?? '');
+  if (!(await canUseBranch(req, branchId))) return res.status(403).json({ error: 'You do not work at that outlet' });
+  const { rows } = await query(
+    `SELECT h.order_id, h.to_status, h.created_at, u.full_name AS by_name
+       FROM order_status_history h
+       JOIN orders o ON o.id = h.order_id
+       LEFT JOIN users u ON u.id = h.changed_by
+      WHERE o.branch_id = $1
+        AND (o.status IN ('pending_payment', 'received', 'preparing', 'ready', 'out_for_delivery')
+             OR (o.status = 'completed' AND o.completed_at > now() - interval '2 hours'))
+        AND h.to_status IN ('preparing', 'ready', 'out_for_delivery', 'completed', 'cancelled')
+      ORDER BY h.created_at`,
+    [branchId]
+  );
+  const trace = {};
+  for (const r of rows) (trace[r.order_id] ||= []).push({ status: r.to_status, by: r.by_name, at: r.created_at });
+  res.json({ trace });
+}));
+
 export default router;
