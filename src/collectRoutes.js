@@ -167,4 +167,43 @@ router.get('/reports/period', h(async (req, res) => {
   });
 }));
 
+// Everything needed to print one order's slip. Every print is logged, and later prints are marked REPRINT.
+router.get('/orders/:id/slip', h(async (req, res) => {
+  if (!isUuid(req.params.id)) return res.status(400).json({ error: 'Invalid order' });
+  const o = (await query(
+    `SELECT o.id, o.order_no, o.pickup_code, o.placed_at, o.order_type, o.status, o.notes, o.guest_name,
+            o.delivery_fee_kobo, o.total_kobo, o.branch_id, b.name AS branch, u.full_name AS customer_name
+       FROM orders o JOIN branches b ON b.id = o.branch_id LEFT JOIN users u ON u.id = o.customer_id
+      WHERE o.id = $1`,
+    [req.params.id]
+  )).rows[0];
+  if (!o || !(await canUseBranch(req, o.branch_id))) return res.status(404).json({ error: 'Order not found' });
+  const items = (await query(
+    `SELECT name_snapshot AS name, quantity, line_total_kobo FROM order_items WHERE order_id = $1 ORDER BY name_snapshot`,
+    [o.id]
+  )).rows;
+  const prior = (await query(`SELECT count(*)::int AS n FROM audit_log WHERE action = 'order.slip_printed' AND target_id = $1`, [o.id])).rows[0].n;
+  await audit(req.user.id, 'order.slip_printed', 'order', o.id, { print_no: prior + 1, order_no: o.order_no });
+  const note = o.notes
+    ? o.notes.replace(' | Online order: pay at the outlet', '').replace('Online order: pay at the outlet', 'Pay at the outlet')
+    : null;
+  res.json({
+    slip: {
+      order_no: o.order_no,
+      pickup_code: o.pickup_code,
+      placed_at: o.placed_at,
+      branch: o.branch,
+      order_type: o.order_type,
+      status: o.status,
+      customer: o.customer_name || o.guest_name || null,
+      notes: note,
+      items: items.map((i) => ({ name: i.name, quantity: i.quantity, line_total_kobo: Number(i.line_total_kobo) })),
+      delivery_fee_kobo: Number(o.delivery_fee_kobo || 0),
+      total_kobo: Number(o.total_kobo),
+      print_no: prior + 1,
+      printed_at: new Date().toISOString(),
+    },
+  });
+}));
+
 export default router;
