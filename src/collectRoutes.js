@@ -8,7 +8,8 @@ const router = Router();
 router.use(requireAuth, requireRole('owner', 'admin', 'supervisor', 'staff'));
 
 const isUuid = (s) => /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(s));
-const isManager = (role) => ['owner', 'admin'].includes(role);
+// Only the owner can use every outlet. Admins and everyone else are limited to the outlets they are placed at.
+const isManager = (role) => role === 'owner';
 
 const h = (fn) => async (req, res) => {
   try {
