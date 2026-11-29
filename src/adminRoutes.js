@@ -10,6 +10,9 @@ router.use(requireAuth, requireRole('owner', 'admin'));
 const CAN_MANAGE = { owner: ['admin', 'supervisor', 'staff'], admin: ['staff'] };
 const WEAK = new Set(['123456', '654321', '123123', '112233', '121212']);
 const isUuid = (s) => /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(s));
+const isOwner = (req) => req.user.role === 'owner';
+
+class UserError extends Error {}
 
 function tempPinProblem(pin) {
   const p = String(pin ?? '');
@@ -22,6 +25,7 @@ const h = (fn) => async (req, res) => {
   try {
     await fn(req, res);
   } catch (err) {
+    if (err instanceof UserError) return res.status(400).json({ error: err.message });
     console.error('Admin route error:', err);
     if (err.code === '23505') return res.status(409).json({ error: 'That phone number is already registered' });
     res.status(500).json({ error: 'Something went wrong' });
@@ -55,6 +59,31 @@ async function audit(actorId, action, targetId, details) {
   }
 }
 
+// The outlets the person making the request may place others at: the owner has all, an admin only their own.
+async function actorBranches(req) {
+  const { rows } = isOwner(req)
+    ? await query(`SELECT id, code, name FROM branches WHERE is_active = true ORDER BY name`)
+    : await query(
+        `SELECT b.id, b.code, b.name FROM branches b JOIN user_branches ub ON ub.branch_id = b.id
+          WHERE ub.user_id = $1 AND b.is_active = true ORDER BY b.name`,
+        [req.user.id]
+      );
+  return rows;
+}
+
+// Accepts branch_ids (a list) or the older branch_id (one). Admins may have several outlets; everyone else exactly one.
+async function pickBranches(req, role, body) {
+  const raw = Array.isArray(body?.branch_ids) ? body.branch_ids : body?.branch_id ? [body.branch_id] : [];
+  const ids = [...new Set(raw.map(String))];
+  if (ids.length === 0) throw new UserError('Choose at least one outlet');
+  if (ids.some((x) => !isUuid(x))) throw new UserError('Outlet not found');
+  if (role !== 'admin' && ids.length > 1) throw new UserError('Staff and supervisors work at one outlet. Only admins can have several.');
+  const allowed = await actorBranches(req);
+  const ok = new Map(allowed.map((b) => [b.id, b]));
+  if (ids.some((x) => !ok.has(x))) throw new UserError('You can only use outlets you work at');
+  return ids.map((x) => ok.get(x));
+}
+
 async function loadManageable(req, res) {
   if (!isUuid(req.params.id)) {
     res.status(400).json({ error: 'Invalid staff id' });
@@ -69,30 +98,47 @@ async function loadManageable(req, res) {
     res.status(404).json({ error: 'Staff member not found' });
     return null;
   }
+  if (!isOwner(req)) {
+    // An admin may manage people at their own outlets, and people not placed anywhere yet.
+    const share = await query(
+      `SELECT 1 FROM user_branches ub WHERE ub.user_id = $1 AND ub.branch_id IN (SELECT branch_id FROM user_branches WHERE user_id = $2)`,
+      [t.id, req.user.id]
+    );
+    const any = await query(`SELECT 1 FROM user_branches WHERE user_id = $1`, [t.id]);
+    if (share.rowCount === 0 && any.rowCount > 0) {
+      res.status(404).json({ error: 'Staff member not found' });
+      return null;
+    }
+  }
   return t;
 }
 
-router.get('/branches', h(async (_req, res) => {
-  const { rows } = await query(`SELECT id, code, name FROM branches WHERE is_active = true ORDER BY name`);
-  res.json({ branches: rows });
+router.get('/branches', h(async (req, res) => {
+  res.json({ branches: await actorBranches(req) });
 }));
 
 router.get('/staff', h(async (req, res) => {
   const { rows } = await query(
     `SELECT u.id, u.role, u.full_name, u.phone, u.is_active, u.last_login_at, u.must_change_pin,
-            b.id AS branch_id, b.code AS branch_code, b.name AS branch_name
+            COALESCE((SELECT json_agg(json_build_object('id', b.id, 'code', b.code, 'name', b.name) ORDER BY b.name)
+                        FROM user_branches ub JOIN branches b ON b.id = ub.branch_id WHERE ub.user_id = u.id), '[]'::json) AS branches
        FROM users u
-       LEFT JOIN staff_assignments sa ON sa.user_id = u.id AND sa.ended_at IS NULL
-       LEFT JOIN branches b ON b.id = sa.branch_id
       WHERE u.role::text = ANY($1::text[]) AND u.deleted_at IS NULL
       ORDER BY u.is_active DESC, u.role, u.full_name`,
     [CAN_MANAGE[req.user.role]]
   );
-  res.json({ staff: rows });
+  let list = rows;
+  if (!isOwner(req)) {
+    const mine = new Set((await actorBranches(req)).map((b) => b.id));
+    list = rows.filter((r) => r.branches.length === 0 || r.branches.some((b) => mine.has(b.id)));
+  }
+  res.json({
+    staff: list.map((r) => ({ ...r, branch_id: r.branches[0]?.id || null, branch_name: r.branches[0]?.name || null })),
+  });
 }));
 
 router.post('/staff', h(async (req, res) => {
-  const { full_name, role, branch_id, temp_pin } = req.body || {};
+  const { full_name, role, temp_pin } = req.body || {};
   const phone = normalizePhone(req.body?.phone);
   const name = String(full_name ?? '').trim();
   if (name.length < 2) return res.status(400).json({ error: 'Enter the staff member’s full name' });
@@ -100,9 +146,7 @@ router.post('/staff', h(async (req, res) => {
   if (!CAN_MANAGE[req.user.role].includes(role)) return res.status(403).json({ error: 'You cannot create that kind of account' });
   const pinErr = tempPinProblem(temp_pin);
   if (pinErr) return res.status(400).json({ error: pinErr });
-  if (!isUuid(branch_id)) return res.status(400).json({ error: 'Choose an outlet' });
-  const b = await query(`SELECT id, name FROM branches WHERE id = $1 AND is_active = true`, [branch_id]);
-  if (!b.rows[0]) return res.status(400).json({ error: 'Outlet not found' });
+  const chosen = await pickBranches(req, role, req.body);
   const hash = await hashPassword(String(temp_pin));
   const created = await tx(async (c) => {
     const u = await c.query(
@@ -110,48 +154,49 @@ router.post('/staff', h(async (req, res) => {
        VALUES ($1::user_role, $2, $3, $4, true) RETURNING id, role, full_name, phone`,
       [role, name, phone, hash]
     );
-    await c.query(`INSERT INTO user_branches (user_id, branch_id) VALUES ($1, $2)`, [u.rows[0].id, branch_id]);
-    await c.query(
-      `INSERT INTO staff_assignments (user_id, branch_id, assigned_by, note) VALUES ($1, $2, $3, 'Account created')`,
-      [u.rows[0].id, branch_id, req.user.id]
-    );
+    for (const b of chosen) {
+      await c.query(`INSERT INTO user_branches (user_id, branch_id) VALUES ($1, $2)`, [u.rows[0].id, b.id]);
+      await c.query(
+        `INSERT INTO staff_assignments (user_id, branch_id, assigned_by, note) VALUES ($1, $2, $3, 'Account created')`,
+        [u.rows[0].id, b.id, req.user.id]
+      );
+    }
     return u.rows[0];
   });
-  await audit(req.user.id, 'staff.created', created.id, { role, branch_id });
-  res.status(201).json({ staff: { ...created, branch: b.rows[0].name } });
+  await audit(req.user.id, 'staff.created', created.id, { role, branch_ids: chosen.map((b) => b.id) });
+  res.status(201).json({ staff: { ...created, branch: chosen.map((b) => b.name).join(', ') } });
 }));
 
 router.post('/staff/:id/assign', h(async (req, res) => {
   const t = await loadManageable(req, res);
   if (!t) return;
   if (!t.is_active) return res.status(400).json({ error: 'Reactivate this account before placing it at an outlet' });
-  const bid = String(req.body?.branch_id ?? '');
-  if (!isUuid(bid)) return res.status(400).json({ error: 'Choose an outlet' });
-  const b = await query(`SELECT id, name FROM branches WHERE id = $1 AND is_active = true`, [bid]);
-  if (!b.rows[0]) return res.status(400).json({ error: 'Outlet not found' });
+  const chosen = await pickBranches(req, t.role, req.body);
   const note = String(req.body?.note ?? '').slice(0, 200) || null;
   const from = await tx(async (c) => {
     const e = await c.query(
       `UPDATE staff_assignments SET ended_at = now() WHERE user_id = $1 AND ended_at IS NULL RETURNING branch_id`,
       [t.id]
     );
-    await c.query(
-      `INSERT INTO staff_assignments (user_id, branch_id, assigned_by, note) VALUES ($1, $2, $3, $4)`,
-      [t.id, bid, req.user.id, note]
-    );
+    for (const b of chosen) {
+      await c.query(
+        `INSERT INTO staff_assignments (user_id, branch_id, assigned_by, note) VALUES ($1, $2, $3, $4)`,
+        [t.id, b.id, req.user.id, note]
+      );
+    }
     await c.query(`DELETE FROM user_branches WHERE user_id = $1`, [t.id]);
-    await c.query(`INSERT INTO user_branches (user_id, branch_id) VALUES ($1, $2)`, [t.id, bid]);
-    return e.rows[0]?.branch_id || null;
+    for (const b of chosen) await c.query(`INSERT INTO user_branches (user_id, branch_id) VALUES ($1, $2)`, [t.id, b.id]);
+    return e.rows.map((r) => r.branch_id);
   });
-  await audit(req.user.id, 'staff.assigned', t.id, { from, to: bid, note });
-  res.json({ ok: true, branch: b.rows[0].name });
+  await audit(req.user.id, 'staff.assigned', t.id, { from, to: chosen.map((b) => b.id), note });
+  res.json({ ok: true, branch: chosen.map((b) => b.name).join(', ') });
 }));
 
 router.post('/staff/:id/deactivate', h(async (req, res) => {
   const t = await loadManageable(req, res);
   if (!t) return;
   await tx(async (c) => {
-    await c.query(`UPDATE users SET is_active = false WHERE id = $1`, [t.id]);
+    await c.query(`UPDATE users SET is_active = false, session_id = gen_random_uuid() WHERE id = $1`, [t.id]);
     await c.query(`UPDATE staff_assignments SET ended_at = now() WHERE user_id = $1 AND ended_at IS NULL`, [t.id]);
     await c.query(`DELETE FROM user_branches WHERE user_id = $1`, [t.id]);
     await c.query(`UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`, [t.id]);
@@ -175,8 +220,9 @@ router.post('/staff/:id/reset-pin', h(async (req, res) => {
   if (pinErr) return res.status(400).json({ error: pinErr });
   const hash = await hashPassword(String(req.body.temp_pin));
   await tx(async (c) => {
+    // A new session id signs the person out on every device straight away.
     await c.query(
-      `UPDATE users SET password_hash = $2, must_change_pin = true, failed_pin_attempts = 0, locked_until = NULL WHERE id = $1`,
+      `UPDATE users SET password_hash = $2, must_change_pin = true, failed_pin_attempts = 0, locked_until = NULL, session_id = gen_random_uuid() WHERE id = $1`,
       [t.id, hash]
     );
     await c.query(`UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`, [t.id]);
