@@ -138,4 +138,32 @@ router.get('/orders/trace', h(async (req, res) => {
   res.json({ trace });
 }));
 
+// Sales between two exact moments (date and time), for comparing two periods. Supervisors and above.
+router.get('/reports/period', h(async (req, res) => {
+  if (!['owner', 'admin', 'supervisor'].includes(req.user.role)) return res.status(403).json({ error: 'You do not have access to this' });
+  const branchId = String(req.query.branch_id ?? '');
+  if (!(await canUseBranch(req, branchId))) return res.status(403).json({ error: 'You do not work at that outlet' });
+  const from = new Date(String(req.query.from ?? ''));
+  const to = new Date(String(req.query.to ?? ''));
+  if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) return res.status(400).json({ error: 'Choose a start and an end time' });
+  if (to <= from) return res.status(400).json({ error: 'The end time must be after the start time' });
+  if (to - from > 93 * 24 * 3600 * 1000) return res.status(400).json({ error: 'Choose a period of up to 3 months' });
+  const where = `o.branch_id = $1 AND o.status <> 'cancelled' AND o.placed_at >= $2 AND o.placed_at <= $3`;
+  const args = [branchId, from.toISOString(), to.toISOString()];
+  const t = (await query(`SELECT count(*)::int AS orders, COALESCE(sum(o.total_kobo), 0)::bigint AS revenue_kobo FROM orders o WHERE ${where}`, args)).rows[0];
+  const items = (await query(
+    `SELECT oi.name_snapshot AS name, sum(oi.quantity)::int AS quantity, sum(oi.line_total_kobo)::bigint AS revenue_kobo
+       FROM order_items oi JOIN orders o ON o.id = oi.order_id
+      WHERE ${where} GROUP BY oi.name_snapshot ORDER BY sum(oi.line_total_kobo) DESC`,
+    args
+  )).rows;
+  res.json({
+    from: from.toISOString(),
+    to: to.toISOString(),
+    orders: t.orders,
+    revenue_kobo: Number(t.revenue_kobo),
+    items: items.map((i) => ({ name: i.name, quantity: i.quantity, revenue_kobo: Number(i.revenue_kobo) })),
+  });
+}));
+
 export default router;
