@@ -276,7 +276,7 @@ router.post('/orders/:id/status', h(async (req, res) => {
   const cur = (await query(`SELECT id, branch_id, status, order_type FROM orders WHERE id = $1`, [req.params.id])).rows[0];
   if (!cur || !(await canUseBranch(req, cur.branch_id))) return res.status(404).json({ error: 'Order not found' });
   if (!(NEXT[cur.status] || []).includes(to)) return res.status(400).json({ error: `An order that is ${cur.status.replace(/_/g, ' ')} cannot move to ${to.replace(/_/g, ' ')}` });
-  if (to === 'cancelled' && !isSupervisorUp(req.user.role)) return res.status(403).json({ error: 'Only a supervisor or above can cancel an order' });
+  if (to === 'cancelled' && req.user.role !== 'owner') return res.status(403).json({ error: 'Only the overall admin can cancel an order' });
   if (to === 'out_for_delivery' && cur.order_type !== 'delivery') return res.status(400).json({ error: 'Only delivery orders go out for delivery' });
   await tx(async (c) => {
     await c.query(
