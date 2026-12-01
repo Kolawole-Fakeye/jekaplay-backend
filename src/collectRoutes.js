@@ -182,8 +182,29 @@ router.get('/orders/:id/slip', h(async (req, res) => {
     `SELECT name_snapshot AS name, quantity, line_total_kobo FROM order_items WHERE order_id = $1 ORDER BY name_snapshot`,
     [o.id]
   )).rows;
-  const prior = (await query(`SELECT count(*)::int AS n FROM audit_log WHERE action = 'order.slip_printed' AND target_id = $1`, [o.id])).rows[0].n;
-  await audit(req.user.id, 'order.slip_printed', 'order', o.id, { print_no: prior + 1, order_no: o.order_no });
+  // One slip per order. The first print is free for anyone; reprints need a supervisor or above and are stamped REPRINT.
+  // The lock stops two quick taps from both counting as the first print.
+  let prior;
+  const c = await pool.connect();
+  try {
+    await c.query('BEGIN');
+    await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [o.id]);
+    prior = (await c.query(`SELECT count(*)::int AS n FROM audit_log WHERE action = 'order.slip_printed' AND target_id = $1`, [o.id])).rows[0].n;
+    if (prior >= 1 && !['owner', 'admin', 'supervisor'].includes(req.user.role)) {
+      await c.query('ROLLBACK');
+      return res.status(403).json({ error: 'This order’s slip was already printed. Ask a supervisor to reprint it.' });
+    }
+    await c.query(
+      `INSERT INTO audit_log (actor_id, action, target_type, target_id, details) VALUES ($1, 'order.slip_printed', 'order', $2, $3::jsonb)`,
+      [req.user.id, o.id, JSON.stringify({ print_no: prior + 1, order_no: o.order_no })]
+    );
+    await c.query('COMMIT');
+  } catch (e) {
+    await c.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    c.release();
+  }
   const note = o.notes
     ? o.notes.replace(' | Online order: pay at the outlet', '').replace('Online order: pay at the outlet', 'Pay at the outlet')
     : null;
