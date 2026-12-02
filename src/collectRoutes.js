@@ -227,4 +227,39 @@ router.get('/orders/:id/slip', h(async (req, res) => {
   });
 }));
 
+// Is this outlet's print laptop online, and is anything waiting to print? Drives the "Printer online" light.
+router.get('/print/status', h(async (req, res) => {
+  const branchId = String(req.query.branch_id ?? '');
+  if (!(await canUseBranch(req, branchId))) return res.status(403).json({ error: 'You do not work at that outlet' });
+  const st = (await query(
+    `SELECT count(*)::int AS stations, max(last_seen_at) AS seen FROM print_stations WHERE branch_id = $1 AND is_active = true`,
+    [branchId]
+  )).rows[0];
+  const q = (await query(
+    `SELECT count(*) FILTER (WHERE status IN ('queued', 'claimed'))::int AS waiting,
+            count(*) FILTER (WHERE status = 'failed' AND created_at > now() - interval '24 hours')::int AS failed
+       FROM print_jobs WHERE branch_id = $1`,
+    [branchId]
+  )).rows[0];
+  res.json({
+    has_station: st.stations > 0,
+    online: !!st.seen && Date.now() - new Date(st.seen).getTime() < 30000,
+    waiting: q.waiting,
+    failed: q.failed,
+  });
+}));
+
+// A supervisor or above asks for another copy. It goes through the same queue and is stamped REPRINT.
+router.post('/orders/:id/reprint', h(async (req, res) => {
+  if (!['owner', 'admin', 'supervisor'].includes(req.user.role)) return res.status(403).json({ error: 'Only a supervisor or above can reprint a slip' });
+  if (!isUuid(req.params.id)) return res.status(400).json({ error: 'Invalid order' });
+  const o = (await query(`SELECT id, order_no, branch_id FROM orders WHERE id = $1`, [req.params.id])).rows[0];
+  if (!o || !(await canUseBranch(req, o.branch_id))) return res.status(404).json({ error: 'Order not found' });
+  const st = await query(`SELECT 1 FROM print_stations WHERE branch_id = $1 AND is_active = true`, [o.branch_id]);
+  if (st.rowCount === 0) return res.status(400).json({ error: 'No print laptop is set up for this outlet' });
+  await query(`INSERT INTO print_jobs (branch_id, order_id, kind, requested_by) VALUES ($1, $2, 'reprint', $3)`, [o.branch_id, o.id, req.user.id]);
+  await audit(req.user.id, 'order.slip_reprint_requested', 'order', o.id, { order_no: o.order_no });
+  res.json({ ok: true });
+}));
+
 export default router;
