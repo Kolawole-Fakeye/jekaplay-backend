@@ -111,6 +111,19 @@ router.post('/orders', h(async (req, res) => {
   const notes = b.notes ? String(b.notes).trim().slice(0, 300) : null;
   const staffId = req.user.id;
 
+  // A reference made by the counter laptop. The same reference from the same staff member is never saved twice.
+  const clientRef = /^[A-Za-z0-9_-]{8,64}$/.test(String(b.client_ref ?? '')) ? String(b.client_ref) : null;
+  // The real time the order was taken, kept when an order taken offline is uploaded later.
+  let placedAt = null;
+  if (b.placed_at) {
+    const ms = new Date(b.placed_at).getTime();
+    if (Number.isFinite(ms) && ms <= Date.now() + 5 * 60 * 1000 && ms >= Date.now() - 7 * 24 * 60 * 60 * 1000) placedAt = new Date(ms).toISOString();
+  }
+  if (clientRef) {
+    const seen = await query(`SELECT * FROM orders WHERE created_by = $1 AND client_ref = $2`, [staffId, clientRef]);
+    if (seen.rowCount > 0) return res.status(200).json({ order: seen.rows[0] });
+  }
+
   const order = await tx(async (c) => {
     if (customerId) {
       if (!isUuid(customerId)) throw new UserError('Invalid customer');
@@ -159,9 +172,10 @@ router.post('/orders', h(async (req, res) => {
 
     const o = (await c.query(
       `INSERT INTO orders (branch_id, channel, order_type, status, customer_id, created_by, delivery_zone_id,
-                           delivery_address, delivery_fee_kobo, subtotal_kobo, discount_kobo, total_kobo, notes, guest_name, guest_phone)
-       VALUES ($1, 'staff', $2::order_type, 'received', $3, $4, $5, $6, $7, $8, 0, $9, $10, $11, $12) RETURNING *`,
-      [branchId, orderType, customerId, staffId, zoneId, address, fee, subtotal, total, notes, guestName, guestPhone]
+                           delivery_address, delivery_fee_kobo, subtotal_kobo, discount_kobo, total_kobo, notes, guest_name, guest_phone,
+                           client_ref, placed_at)
+       VALUES ($1, 'staff', $2::order_type, 'received', $3, $4, $5, $6, $7, $8, 0, $9, $10, $11, $12, $13, COALESCE($14::timestamptz, now())) RETURNING *`,
+      [branchId, orderType, customerId, staffId, zoneId, address, fee, subtotal, total, notes, guestName, guestPhone, clientRef, placedAt]
     )).rows[0];
     await c.query(
       `INSERT INTO order_status_history (order_id, from_status, to_status, changed_by) VALUES ($1, NULL, 'received', $2)`,
@@ -206,8 +220,16 @@ router.post('/orders', h(async (req, res) => {
       }
     }
     return o;
+  }).catch(async (err) => {
+    // Two copies of the same order arrived at the same moment: keep the first and return it.
+    if (err?.code === '23505' && clientRef) {
+      const again = await query(`SELECT * FROM orders WHERE created_by = $1 AND client_ref = $2`, [staffId, clientRef]);
+      if (again.rowCount > 0) return { ...again.rows[0], _repeat: true };
+    }
+    throw err;
   });
-  res.status(201).json({ order });
+  const { _repeat, ...saved } = order;
+  res.status(_repeat ? 200 : 201).json({ order: saved });
 }));
 
 // Staff see only the last three sales made on their own account.
