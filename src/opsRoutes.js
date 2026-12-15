@@ -97,6 +97,48 @@ router.get('/delivery-zones', h(async (req, res) => {
 }));
 
 // Staff take an order. The staff member comes from the login, never from the request.
+// Payment is what releases an order: it records the money, takes the stock and sends it to the kitchen. Safe to call twice.
+const METHODS = ['pos', 'transfer', 'cash'];
+async function settle(c, id, method, userId) {
+  const o = (await c.query(`UPDATE orders SET status = 'received', updated_at = now() WHERE id = $1 AND status = 'pending_payment' RETURNING *`, [id])).rows[0];
+  if (!o) return null;
+  await c.query(`INSERT INTO order_status_history (order_id, from_status, to_status, changed_by) VALUES ($1, 'pending_payment', 'received', $2)`, [id, userId]);
+  if (Number(o.total_kobo) > 0) {
+    await c.query(`INSERT INTO payments (order_id, method, status, amount_kobo, payment_reference, paid_at) VALUES ($1, $2::payment_method, 'paid', $3, $4, now())`,
+      [id, method, o.total_kobo, 'OUTLET-' + id]);
+  }
+  const items = (await c.query(`SELECT menu_item_id, quantity FROM order_items WHERE order_id = $1`, [id])).rows;
+  for (const l of items) {
+      const recipe = await c.query(`SELECT ingredient_id, qty_per_portion FROM recipe_lines WHERE menu_item_id = $1`, [l.menu_item_id]);
+      for (const r of recipe.rows) {
+        const used = Number(r.qty_per_portion) * l.quantity;
+        await c.query(
+          `INSERT INTO stock_movements (branch_id, ingredient_id, delta, reason, order_id, note, created_by)
+           VALUES ($1, $2, $3, 'sale', $4, $5, $6)`,
+          [o.branch_id, r.ingredient_id, -used, o.id, `Order #${o.order_no}`, userId]
+        );
+        const st = await c.query(
+          `UPDATE branch_stock SET quantity = quantity - $1, updated_at = now()
+            WHERE branch_id = $2 AND ingredient_id = $3
+        RETURNING quantity, reorder_level, low_alert_sent_at`,
+          [used, o.branch_id, r.ingredient_id]
+        );
+        const s = st.rows[0];
+        if (s && Number(s.quantity) <= Number(s.reorder_level) && !s.low_alert_sent_at) {
+          const ing = (await c.query(`SELECT name, unit FROM ingredients WHERE id = $1`, [r.ingredient_id])).rows[0] || { name: 'Item', unit: '' };
+          await c.query(
+            `INSERT INTO alerts (branch_id, kind, ingredient_id, message) VALUES ($1, 'low_stock', $2, $3)`,
+            [o.branch_id, r.ingredient_id, `Restock alert: ${ing.name} at ${s.quantity} ${ing.unit} (reorder level: ${s.reorder_level} ${ing.unit})`]
+          );
+          await c.query(`UPDATE branch_stock SET low_alert_sent_at = now() WHERE branch_id = $1 AND ingredient_id = $2`, [o.branch_id, r.ingredient_id]);
+        }
+      }
+  }
+  const pts = Math.floor(Number(o.total_kobo) / 100000);
+  if (o.customer_id && pts > 0) await c.query(`INSERT INTO loyalty_ledger (user_id, points, reason, order_id) VALUES ($1, $2, 'order', $3)`, [o.customer_id, pts, id]);
+  return o;
+}
+
 router.post('/orders', h(async (req, res) => {
   const b = req.body || {};
   const branchId = String(b.branch_id ?? '');
@@ -123,9 +165,10 @@ router.post('/orders', h(async (req, res) => {
   }
   if (clientRef) {
     const seen = await query(`SELECT * FROM orders WHERE created_by = $1 AND client_ref = $2`, [staffId, clientRef]);
-    if (seen.rowCount > 0) return res.status(200).json({ order: seen.rows[0] });
+    if (seen.rowCount > 0) return res.status(200).json({ order: await payRepeat(seen.rows[0]) });
   }
 
+  const method = METHODS.includes(b.payment_method) ? b.payment_method : null;
   const createOrder = (pickupCode) => tx(async (c) => {
     if (customerId) {
       if (!isUuid(customerId)) throw new UserError('Invalid customer');
@@ -176,11 +219,11 @@ router.post('/orders', h(async (req, res) => {
       `INSERT INTO orders (branch_id, channel, order_type, status, customer_id, created_by, delivery_zone_id,
                            delivery_address, delivery_fee_kobo, subtotal_kobo, discount_kobo, total_kobo, notes, guest_name, guest_phone,
                            client_ref, placed_at, pickup_code)
-       VALUES ($1, 'staff', $2::order_type, 'received', $3, $4, $5, $6, $7, $8, 0, $9, $10, $11, $12, $13, COALESCE($14::timestamptz, now()), $15) RETURNING *`,
+       VALUES ($1, 'staff', $2::order_type, 'pending_payment', $3, $4, $5, $6, $7, $8, 0, $9, $10, $11, $12, $13, COALESCE($14::timestamptz, now()), $15) RETURNING *`,
       [branchId, orderType, customerId, staffId, zoneId, address, fee, subtotal, total, notes, guestName, guestPhone, clientRef, placedAt, pickupCode]
     )).rows[0];
     await c.query(
-      `INSERT INTO order_status_history (order_id, from_status, to_status, changed_by) VALUES ($1, NULL, 'received', $2)`,
+      `INSERT INTO order_status_history (order_id, from_status, to_status, changed_by) VALUES ($1, NULL, 'pending_payment', $2)`,
       [o.id, staffId]
     );
 
@@ -190,39 +233,14 @@ router.post('/orders', h(async (req, res) => {
          VALUES ($1, $2, $3, $4, $5, $6, $7)`,
         [o.id, l.id, l.name, l.price, l.qty, l.price * l.qty, l.note]
       );
-      const recipe = await c.query(`SELECT ingredient_id, qty_per_portion FROM recipe_lines WHERE menu_item_id = $1`, [l.id]);
-      for (const r of recipe.rows) {
-        const used = Number(r.qty_per_portion) * l.qty;
-        await c.query(
-          `INSERT INTO stock_movements (branch_id, ingredient_id, delta, reason, order_id, note, created_by)
-           VALUES ($1, $2, $3, 'sale', $4, $5, $6)`,
-          [branchId, r.ingredient_id, -used, o.id, `Order #${o.order_no}`, staffId]
-        );
-        const st = await c.query(
-          `UPDATE branch_stock SET quantity = quantity - $1, updated_at = now()
-            WHERE branch_id = $2 AND ingredient_id = $3
-        RETURNING quantity, reorder_level, low_alert_sent_at`,
-          [used, branchId, r.ingredient_id]
-        );
-        const s = st.rows[0];
-        if (s && Number(s.quantity) <= Number(s.reorder_level) && !s.low_alert_sent_at) {
-          const ing = (await c.query(`SELECT name, unit FROM ingredients WHERE id = $1`, [r.ingredient_id])).rows[0] || { name: 'Item', unit: '' };
-          await c.query(
-            `INSERT INTO alerts (branch_id, kind, ingredient_id, message) VALUES ($1, 'low_stock', $2, $3)`,
-            [branchId, r.ingredient_id, `Restock alert: ${ing.name} at ${s.quantity} ${ing.unit} (reorder level: ${s.reorder_level} ${ing.unit})`]
-          );
-          await c.query(`UPDATE branch_stock SET low_alert_sent_at = now() WHERE branch_id = $1 AND ingredient_id = $2`, [branchId, r.ingredient_id]);
-        }
-      }
     }
-    if (customerId) {
-      const pts = Math.floor(total / 100000);
-      if (pts > 0) {
-        await c.query(`INSERT INTO loyalty_ledger (user_id, points, reason, order_id) VALUES ($1, $2, 'order', $3)`, [customerId, pts, o.id]);
-      }
-    }
-    return o;
+    // hold = wait for payment. Older app versions send neither field and are treated as paid at the counter, as before.
+    if (b.hold && !method) return o;
+    return (await settle(c, o.id, method || 'pos', staffId)) || o;
   });
+
+  // The same order sent again, now with a payment, releases it.
+  const payRepeat = async (row) => (method && row.status === 'pending_payment' ? (await tx((c) => settle(c, row.id, method, staffId))) || row : row);
 
   let order;
   try {
@@ -232,7 +250,7 @@ router.post('/orders', h(async (req, res) => {
     if (dup && clientRef) {
       // Two copies of the same order arrived at the same moment: keep the first and return it.
       const again = await query(`SELECT * FROM orders WHERE created_by = $1 AND client_ref = $2`, [staffId, clientRef]);
-      if (again.rowCount > 0) order = { ...again.rows[0], _repeat: true };
+      if (again.rowCount > 0) order = { ...(await payRepeat(again.rows[0])), _repeat: true };
     }
     if (!order && dup && clientCode && err.constraint === 'idx_orders_open_pickup_code') {
       // The code on the offline slip is already used by another open order here: save the order with a fresh code.
@@ -288,7 +306,8 @@ router.get('/orders/board', h(async (req, res) => {
        LEFT JOIN users u ON u.id = o.customer_id
        LEFT JOIN users s ON s.id = o.created_by
       WHERE o.branch_id = $1
-        AND (o.status IN ('pending_payment', 'received', 'preparing', 'ready', 'out_for_delivery')
+        AND (o.placed_at AT TIME ZONE 'Africa/Lagos')::date = (now() AT TIME ZONE 'Africa/Lagos')::date
+        AND (o.status IN ('received', 'preparing', 'ready', 'out_for_delivery')
              OR (o.status = 'completed' AND o.completed_at > now() - interval '2 hours'))
       ORDER BY o.placed_at LIMIT 150`,
     [branchId]
@@ -296,12 +315,12 @@ router.get('/orders/board', h(async (req, res) => {
   res.json({ orders: rows, server_time: new Date().toISOString() });
 }));
 
+// There is deliberately no way to cancel. Unpaid orders move only when paid.
 const NEXT = {
-  pending_payment: ['received', 'cancelled'],
-  received: ['preparing', 'cancelled'],
-  preparing: ['ready', 'cancelled'],
-  ready: ['completed', 'out_for_delivery', 'cancelled'],
-  out_for_delivery: ['completed', 'cancelled'],
+  received: ['preparing'],
+  preparing: ['ready'],
+  ready: ['completed', 'out_for_delivery'],
+  out_for_delivery: ['completed'],
 };
 
 router.post('/orders/:id/status', h(async (req, res) => {
@@ -310,32 +329,17 @@ router.post('/orders/:id/status', h(async (req, res) => {
   const cur = (await query(`SELECT id, branch_id, status, order_type FROM orders WHERE id = $1`, [req.params.id])).rows[0];
   if (!cur || !(await canUseBranch(req, cur.branch_id))) return res.status(404).json({ error: 'Order not found' });
   if (!(NEXT[cur.status] || []).includes(to)) return res.status(400).json({ error: `An order that is ${cur.status.replace(/_/g, ' ')} cannot move to ${to.replace(/_/g, ' ')}` });
-  if (to === 'cancelled' && req.user.role !== 'owner') return res.status(403).json({ error: 'Only the overall admin can cancel an order' });
   if (to === 'out_for_delivery' && cur.order_type !== 'delivery') return res.status(400).json({ error: 'Only delivery orders go out for delivery' });
   await tx(async (c) => {
     await c.query(
       `UPDATE orders SET status = $2::order_status, updated_at = now(),
               completed_at = CASE WHEN $3 THEN now() ELSE completed_at END WHERE id = $1`,
-      [cur.id, to, to === 'completed' || to === 'cancelled']
+      [cur.id, to, to === 'completed']
     );
     await c.query(
       `INSERT INTO order_status_history (order_id, from_status, to_status, changed_by) VALUES ($1, $2::order_status, $3::order_status, $4)`,
       [cur.id, cur.status, to, req.user.id]
     );
-    if (to === 'cancelled') {
-      const mv = await c.query(`SELECT ingredient_id, delta FROM stock_movements WHERE order_id = $1 AND reason = 'sale'`, [cur.id]);
-      for (const m of mv.rows) {
-        await c.query(
-          `UPDATE branch_stock SET quantity = quantity - $1, updated_at = now() WHERE branch_id = $2 AND ingredient_id = $3`,
-          [m.delta, cur.branch_id, m.ingredient_id]
-        );
-        await c.query(
-          `INSERT INTO stock_movements (branch_id, ingredient_id, delta, reason, order_id, note, created_by)
-           VALUES ($1, $2, $3, 'adjustment', $4, 'Order cancelled', $5)`,
-          [cur.branch_id, m.ingredient_id, -m.delta, cur.id, req.user.id]
-        );
-      }
-    }
   });
   res.json({ ok: true, status: to });
 }));
