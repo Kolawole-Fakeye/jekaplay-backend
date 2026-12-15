@@ -112,7 +112,7 @@ router.get('/orders/new-count', h(async (req, res) => {
   const branchId = String(req.query.branch_id ?? '');
   if (!(await canUseBranch(req, branchId))) return res.status(403).json({ error: 'You do not work at that outlet' });
   const r = await query(
-    `SELECT count(*)::int AS n FROM orders WHERE branch_id = $1 AND status IN ('pending_payment', 'received')`,
+    `SELECT count(*)::int AS n FROM orders WHERE branch_id = $1 AND status IN ('received') AND (placed_at AT TIME ZONE 'Africa/Lagos')::date = (now() AT TIME ZONE 'Africa/Lagos')::date`,
     [branchId]
   );
   res.json({ count: r.rows[0].n });
@@ -128,7 +128,7 @@ router.get('/orders/trace', h(async (req, res) => {
        JOIN orders o ON o.id = h.order_id
        LEFT JOIN users u ON u.id = h.changed_by
       WHERE o.branch_id = $1
-        AND (o.status IN ('pending_payment', 'received', 'preparing', 'ready', 'out_for_delivery')
+        AND (o.status IN ('received', 'preparing', 'ready', 'out_for_delivery')
              OR (o.status = 'completed' AND o.completed_at > now() - interval '2 hours'))
         AND h.to_status IN ('preparing', 'ready', 'out_for_delivery', 'completed', 'cancelled')
       ORDER BY h.created_at`,
@@ -149,7 +149,7 @@ router.get('/reports/period', h(async (req, res) => {
   if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) return res.status(400).json({ error: 'Choose a start and an end time' });
   if (to <= from) return res.status(400).json({ error: 'The end time must be after the start time' });
   if (to - from > 93 * 24 * 3600 * 1000) return res.status(400).json({ error: 'Choose a period of up to 3 months' });
-  const where = `o.branch_id = $1 AND o.status <> 'cancelled' AND o.placed_at >= $2 AND o.placed_at <= $3`;
+  const where = `o.branch_id = $1 AND o.status NOT IN ('cancelled', 'pending_payment') AND o.placed_at >= $2 AND o.placed_at <= $3`;
   const args = [branchId, from.toISOString(), to.toISOString()];
   const t = (await query(`SELECT count(*)::int AS orders, COALESCE(sum(o.total_kobo), 0)::bigint AS revenue_kobo FROM orders o WHERE ${where}`, args)).rows[0];
   const items = (await query(
@@ -182,6 +182,7 @@ router.get('/orders/:id/slip', h(async (req, res) => {
     `SELECT name_snapshot AS name, quantity, line_total_kobo FROM order_items WHERE order_id = $1 ORDER BY name_snapshot`,
     [o.id]
   )).rows;
+  if (o.status === 'pending_payment') return res.status(409).json({ error: 'This order is not paid yet' });
   // One slip per order. The first print is free for anyone; reprints need a supervisor or above and are stamped REPRINT.
   // The lock stops two quick taps from both counting as the first print.
   let prior;
