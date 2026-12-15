@@ -214,20 +214,20 @@ router.get('/reports/sales', h(async (req, res) => {
   const dateMatch = `(o.placed_at AT TIME ZONE 'Africa/Lagos')::date = $2::date`;
   const totals = await query(
     `SELECT count(*)::int AS orders, COALESCE(sum(o.total_kobo), 0)::int AS revenue_kobo
-       FROM orders o WHERE o.branch_id = $1 AND o.status <> 'cancelled' AND ${dateMatch}`,
+       FROM orders o WHERE o.branch_id = $1 AND o.status NOT IN ('cancelled', 'pending_payment') AND ${dateMatch}`,
     [branchId, date]
   );
   const byStaff = await query(
     `SELECT COALESCE(u.full_name, 'Online / customer') AS staff, count(*)::int AS orders, sum(o.total_kobo)::int AS revenue_kobo
        FROM orders o LEFT JOIN users u ON u.id = o.created_by
-      WHERE o.branch_id = $1 AND o.status <> 'cancelled' AND ${dateMatch}
+      WHERE o.branch_id = $1 AND o.status NOT IN ('cancelled', 'pending_payment') AND ${dateMatch}
       GROUP BY 1 ORDER BY revenue_kobo DESC`,
     [branchId, date]
   );
   const items = await query(
     `SELECT oi.name_snapshot AS name, sum(oi.quantity)::int AS quantity, sum(oi.line_total_kobo)::int AS revenue_kobo
        FROM order_items oi JOIN orders o ON o.id = oi.order_id
-      WHERE o.branch_id = $1 AND o.status <> 'cancelled' AND ${dateMatch}
+      WHERE o.branch_id = $1 AND o.status NOT IN ('cancelled', 'pending_payment') AND ${dateMatch}
       GROUP BY 1 ORDER BY revenue_kobo DESC`,
     [branchId, date]
   );
@@ -247,7 +247,42 @@ router.get('/reports/sales', h(async (req, res) => {
     const status = Math.abs(pct) <= TOLERANCE ? 'on_track' : diff < 0 ? 'shortfall' : 'excess';
     return { ...v, difference: Math.round(diff * 1000) / 1000, difference_pct: Math.round(pct * 1000) / 10, status };
   });
-  res.json({ date, inventory: day.summary, totals: totals.rows[0], by_staff: byStaff.rows, items_sold: items.rows, ingredient_check: check });
+  const paid = await query(
+    `SELECT p.method, count(*)::int AS orders, sum(p.amount_kobo)::int AS amount_kobo FROM payments p JOIN orders o ON o.id = p.order_id
+      WHERE o.branch_id = $1 AND p.status = 'paid' AND o.status <> 'cancelled' AND ${dateMatch} GROUP BY 1 ORDER BY 1`,
+    [branchId, date]
+  );
+  const unpaid = await query(
+    `SELECT COALESCE(u.full_name, 'Online / customer') AS staff, count(*)::int AS orders, sum(o.total_kobo)::int AS amount_kobo
+       FROM orders o LEFT JOIN users u ON u.id = o.created_by
+      WHERE o.branch_id = $1 AND o.status = 'pending_payment' AND ${dateMatch} GROUP BY 1`,
+    [branchId, date]
+  );
+  const closed = await query(
+    `SELECT u.full_name AS by, c.closed_at, c.orders, c.sales_kobo::float8 AS sales_kobo
+       FROM day_closes c JOIN users u ON u.id = c.closed_by WHERE c.branch_id = $1 AND c.day = $2::date`,
+    [branchId, date]
+  );
+  res.json({ closed: closed.rows[0] || null, payments: paid.rows, unpaid: unpaid.rows, date, inventory: day.summary, totals: totals.rows[0], by_staff: byStaff.rows, items_sold: items.rows, ingredient_check: check });
+}));
+
+// Close the day: a signed snapshot of the totals. Once only; there is no reopen.
+router.post('/reports/close', h(async (req, res) => {
+  const branchId = String(req.body?.branch_id ?? '');
+  if (!(await canUseBranch(req, branchId))) return res.status(403).json({ error: 'You do not work at that outlet' });
+  const date = pickDate(req.body?.date);
+  if (req.user.role === 'supervisor' && !(await dayRows(branchId, date)).summary.complete) {
+    return res.status(403).json({ error: 'Fill in the day’s inventory before closing.' });
+  }
+  const r = await query(
+    `INSERT INTO day_closes (branch_id, day, closed_by, orders, sales_kobo)
+     SELECT $1, $2::date, $3, count(*), COALESCE(sum(total_kobo), 0) FROM orders
+      WHERE branch_id = $1 AND status NOT IN ('cancelled', 'pending_payment') AND (placed_at AT TIME ZONE 'Africa/Lagos')::date = $2::date
+     ON CONFLICT (branch_id, day) DO NOTHING`,
+    [branchId, date, req.user.id]
+  );
+  if (r.rowCount === 0) return res.status(409).json({ error: 'This day is already closed' });
+  res.json({ ok: true });
 }));
 
 export default router;
