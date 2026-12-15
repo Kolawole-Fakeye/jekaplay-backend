@@ -262,17 +262,17 @@ router.post('/orders', h(async (req, res) => {
   res.status(_repeat ? 200 : 201).json({ order: saved, pickup_code_changed: !!clientCode && !_repeat && saved.pickup_code !== clientCode });
 }));
 
-// Staff see only the last three sales made on their own account.
+// Staff see only the last three sales made on their own account. The owner sees every sale at every outlet.
 router.get('/my-sales', h(async (req, res) => {
   const { rows } = await query(
-    `SELECT o.id, o.order_no, o.placed_at, o.order_type, o.status, o.total_kobo, b.name AS branch,
+    `SELECT o.id, o.order_no, o.placed_at, o.order_type, o.status, o.total_kobo, b.name AS branch, u.full_name AS staff,
             (SELECT json_agg(json_build_object('name', oi.name_snapshot, 'quantity', oi.quantity) ORDER BY oi.name_snapshot)
                FROM order_items oi WHERE oi.order_id = o.id) AS items
-       FROM orders o JOIN branches b ON b.id = o.branch_id
-      WHERE o.created_by = $1 ORDER BY o.placed_at DESC LIMIT 3`,
-    [req.user.id]
+       FROM orders o JOIN branches b ON b.id = o.branch_id LEFT JOIN users u ON u.id = o.created_by
+      WHERE ($2 OR o.created_by = $1) ORDER BY o.placed_at DESC LIMIT CASE WHEN $2 THEN 200 ELSE 3 END`,
+    [req.user.id, req.user.role === 'owner']
   );
-  res.json({ sales: rows });
+  res.json({ sales: rows, all: req.user.role === 'owner' });
 }));
 
 // Customer orders arriving online, for staff to attend to.
